@@ -167,7 +167,7 @@ class MediaPlaybackService : Service() {
             snapshot.album?.takeIf { it.isNotBlank() }
         ).joinToString(" - ")
         val builder = NotificationCompat.Builder(this, MEDIA_CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setSmallIcon(R.drawable.ic_notification_webapp)
             .setContentTitle(title)
             .setContentText(details.ifBlank { getString(R.string.media_playback_active) })
             .setOnlyAlertOnce(true)

@@ -2,9 +2,11 @@ package io.github.edwardlucas.gwamanager.ui
 
 import android.Manifest
 import android.app.ActivityManager
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
@@ -19,6 +21,8 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import com.google.android.material.color.MaterialColors
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import io.github.edwardlucas.gwamanager.GwaManagerApplication
 import io.github.edwardlucas.gwamanager.R
 import io.github.edwardlucas.gwamanager.browser.MediaPlaybackController
@@ -43,6 +47,12 @@ class WebAppActivity : AppCompatActivity() {
     private var webAppId: String? = null
     private var activeUrl: String? = null
     private var activeUserAgentMode: UserAgentMode? = null
+    private var activeEffectiveUserAgentMode: UserAgentMode? = null
+    private var currentLoadedUrl: String? = null
+    private var canGoBack = false
+    private var wasStopped = false
+    private var needsSessionRecovery = false
+    private var recoveryAttempts = 0
     private var lastNormalTopInset = 0
     private var isWebContentFullscreen = false
     private var pendingNotificationPermission: GeckoResult<Int>? = null
@@ -70,8 +80,18 @@ class WebAppActivity : AppCompatActivity() {
         }
 
         app.warmUpGeckoRuntime()
-        geckoView = GeckoView(this)
-        val root = FrameLayout(this)
+        val surfaceColor = MaterialColors.getColor(
+            this,
+            com.google.android.material.R.attr.colorSurface,
+            0
+        )
+        geckoView = GeckoView(this).apply {
+            setBackgroundColor(surfaceColor)
+            coverUntilFirstPaint(surfaceColor)
+        }
+        val root = FrameLayout(this).apply {
+            setBackgroundColor(surfaceColor)
+        }
         contentRoot = root
         root.addView(
             geckoView,
@@ -101,15 +121,30 @@ class WebAppActivity : AppCompatActivity() {
                         finish()
                         return
                     }
+                    if (isWebContentFullscreen) {
+                        activeSession.exitFullScreen()
+                        setWebContentFullscreen(false)
+                        return
+                    }
                     activeSession.processBackPressed().accept(
                         { handled ->
-                            if (handled != true && !isFinishing) {
+                            if (handled == true || isFinishing || isDestroyed) {
+                                return@accept
+                            }
+                            if (canGoBack) {
+                                activeSession.goBack()
+                            } else {
                                 finish()
                             }
                         },
                         { exception ->
                             Log.e(TAG, "Unable to process web content back press.", exception)
-                            if (!isFinishing) {
+                            if (isFinishing || isDestroyed) {
+                                return@accept
+                            }
+                            if (canGoBack) {
+                                activeSession.goBack()
+                            } else {
                                 finish()
                             }
                         }
@@ -147,12 +182,40 @@ class WebAppActivity : AppCompatActivity() {
     override fun onStart() {
         super.onStart()
         isActivityStarted = true
+        val surfaceColor = MaterialColors.getColor(
+            this,
+            com.google.android.material.R.attr.colorSurface,
+            0
+        )
         webAppId?.let { id ->
             app.webAppRepository.findById(id)?.let { config ->
-                if (sessionNeedsRefresh(config)) {
+                if (needsSessionRecovery || session?.isOpen == false || session == null) {
+                    recoverSession(config)
+                } else if (sessionNeedsRefresh(config)) {
                     attachWebApp(config)
+                } else {
+                    val activeSession = session
+                    if (activeSession != null && ::geckoView.isInitialized) {
+                        if (wasStopped) {
+                            if (MediaPlaybackController.isActiveFor(id)) {
+                                // Keep active media uninterrupted without forcing a layout pass or surface teardown
+                                activeSession.setActive(true)
+                                if (geckoView.session !== activeSession) {
+                                    geckoView.setSession(activeSession)
+                                }
+                            } else {
+                                // Rebind the session after returning from background to prevent black compositor frames
+                                geckoView.coverUntilFirstPaint(surfaceColor)
+                                geckoView.releaseSession()
+                                geckoView.setSession(activeSession)
+                                activeSession.setActive(true)
+                            }
+                        } else {
+                            activeSession.setActive(true)
+                        }
+                    }
                 }
-                session?.setActive(true)
+                wasStopped = false
                 app.webNotificationBridge.setActiveWebApp(id)
                 applyTaskIdentity(config)
                 requestTaskIcon(config)
@@ -165,8 +228,24 @@ class WebAppActivity : AppCompatActivity() {
 
     override fun onStop() {
         isActivityStarted = false
-        session?.setActive(false)
+        wasStopped = true
+        val keepAliveForMedia = webAppId?.let { MediaPlaybackController.isActiveFor(it) } == true
+        if (!keepAliveForMedia) {
+            session?.setActive(false)
+        }
         super.onStop()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        val id = webAppId ?: return
+        val config = app.webAppRepository.findById(id) ?: return
+        if (config.userAgentMode == UserAgentMode.AUTO) {
+            val newEffective = config.userAgentMode.resolve(newConfig.smallestScreenWidthDp)
+            if (newEffective != activeEffectiveUserAgentMode) {
+                attachWebApp(config)
+            }
+        }
     }
 
     override fun onDestroy() {
@@ -177,7 +256,10 @@ class WebAppActivity : AppCompatActivity() {
         isActivityStarted = false
         mediaNotificationPermissionQueued = false
         mediaNotificationPermissionRequestInFlight = false
-        session?.setActive(false)
+        val keepAliveForMedia = webAppId?.let { MediaPlaybackController.isActiveFor(it) } == true && !isFinishing
+        if (!keepAliveForMedia) {
+            session?.setActive(false)
+        }
         if (::geckoView.isInitialized) {
             geckoView.releaseSession()
         }
@@ -192,40 +274,83 @@ class WebAppActivity : AppCompatActivity() {
             GeckoSession.PermissionDelegate.ContentPermission.VALUE_DENY
         )
         pendingNotificationPermission = null
-        session?.setActive(false)
         if (::geckoView.isInitialized) {
             geckoView.releaseSession()
         }
 
+        val effectiveMode = resolveEffectiveUserAgentMode(config)
         val currentSession = app.sessionManager.getOrCreate(
             webAppId = config.id,
-            userAgentMode = config.userAgentMode,
+            effectiveUserAgentMode = effectiveMode,
             runtime = app.getGeckoRuntime()
         )
-        currentSession.setContentDelegate(createContentDelegate())
-        currentSession.setPermissionDelegate(createPermissionDelegate())
-        currentSession.setNavigationDelegate(createNavigationDelegate())
-        currentSession.setMediaSessionDelegate(createMediaSessionDelegate(config.id))
+        bindSessionDelegates(currentSession, config.id)
         currentSession.setActive(true)
         session = currentSession
         webAppId = config.id
         activeUrl = config.url
         activeUserAgentMode = config.userAgentMode
+        activeEffectiveUserAgentMode = effectiveMode
+        needsSessionRecovery = false
         applyTaskIdentity(config)
         requestTaskIcon(config)
         geckoView.setSession(currentSession)
         app.sessionManager.loadUrl(
             webAppId = config.id,
-            userAgentMode = config.userAgentMode,
             url = config.url,
             session = currentSession
         )
     }
 
+    private fun recoverSession(config: WebAppConfig) {
+        if (isWebContentFullscreen) {
+            setWebContentFullscreen(false)
+        }
+        needsSessionRecovery = false
+        if (::geckoView.isInitialized) {
+            geckoView.releaseSession()
+        }
+        val effectiveMode = resolveEffectiveUserAgentMode(config)
+        val urlToLoad = currentLoadedUrl ?: config.url
+        val newSession = app.sessionManager.recreate(
+            webAppId = config.id,
+            effectiveUserAgentMode = effectiveMode,
+            runtime = app.getGeckoRuntime()
+        )
+        bindSessionDelegates(newSession, config.id)
+        newSession.setActive(true)
+        session = newSession
+        webAppId = config.id
+        activeUrl = config.url
+        activeUserAgentMode = config.userAgentMode
+        activeEffectiveUserAgentMode = effectiveMode
+        canGoBack = false
+        geckoView.setSession(newSession)
+        app.sessionManager.loadUrl(
+            webAppId = config.id,
+            url = urlToLoad,
+            session = newSession
+        )
+    }
+
+    private fun bindSessionDelegates(targetSession: GeckoSession, id: String) {
+        targetSession.setContentDelegate(createContentDelegate())
+        targetSession.setPermissionDelegate(createPermissionDelegate())
+        targetSession.setNavigationDelegate(createNavigationDelegate())
+        targetSession.setMediaSessionDelegate(createMediaSessionDelegate(id))
+        targetSession.setProgressDelegate(createProgressDelegate())
+    }
+
+    private fun resolveEffectiveUserAgentMode(config: WebAppConfig): UserAgentMode {
+        return config.userAgentMode.resolve(resources.configuration.smallestScreenWidthDp)
+    }
+
     private fun sessionNeedsRefresh(config: WebAppConfig): Boolean {
+        val effectiveMode = resolveEffectiveUserAgentMode(config)
         return webAppId != config.id ||
             activeUrl != config.url ||
-            activeUserAgentMode != config.userAgentMode
+            activeUserAgentMode != config.userAgentMode ||
+            activeEffectiveUserAgentMode != effectiveMode
     }
 
     private fun showMissingWebApp() {
@@ -391,19 +516,60 @@ class WebAppActivity : AppCompatActivity() {
         }
     }
 
+    private fun createProgressDelegate(): GeckoSession.ProgressDelegate {
+        return object : GeckoSession.ProgressDelegate {
+            override fun onPageStop(session: GeckoSession, success: Boolean) {
+                if (success) {
+                    recoveryAttempts = 0
+                }
+            }
+        }
+    }
+
     private fun createNavigationDelegate(): GeckoSession.NavigationDelegate {
         val activityReference = WeakReference(this)
         return object : GeckoSession.NavigationDelegate {
+            override fun onLocationChange(
+                session: GeckoSession,
+                url: String?,
+                perms: MutableList<GeckoSession.PermissionDelegate.ContentPermission>,
+                hasUserGesture: Boolean
+            ) {
+                if (!url.isNullOrBlank() && WebAppUrlValidator.validate(url) != null) {
+                    currentLoadedUrl = url
+                }
+            }
+
+            override fun onCanGoBack(session: GeckoSession, canGoBack: Boolean) {
+                activityReference.get()?.canGoBack = canGoBack
+            }
+
             override fun onLoadRequest(
                 session: GeckoSession,
                 request: GeckoSession.NavigationDelegate.LoadRequest
             ): GeckoResult<AllowOrDeny>? {
-                if (request.isRedirect) {
-                    Log.d(TAG, "WebApp redirect: ${request.triggerUri} -> ${request.uri}")
+                val uri = request.uri
+                val scheme = Uri.parse(uri).scheme?.lowercase()
+                if (scheme != null && scheme != "http" && scheme != "https" &&
+                    scheme != "about" && scheme != "data" && scheme != "blob"
+                ) {
+                    activityReference.get()?.openExternalIntent(uri)
+                    return GeckoResult.fromValue(AllowOrDeny.DENY)
                 }
                 if (request.target == GeckoSession.NavigationDelegate.TARGET_WINDOW_NEW) {
-                    Log.w(TAG, "WebApp requested a new window for ${request.uri}.")
+                    Log.d(TAG, "Opening TARGET_WINDOW_NEW request in current session: $uri")
+                    session.loadUri(uri)
+                    return GeckoResult.fromValue(AllowOrDeny.DENY)
                 }
+                return null
+            }
+
+            override fun onNewSession(
+                session: GeckoSession,
+                uri: String
+            ): GeckoResult<GeckoSession>? {
+                Log.d(TAG, "Handling new session request in current session: $uri")
+                session.loadUri(uri)
                 return null
             }
 
@@ -450,31 +616,28 @@ class WebAppActivity : AppCompatActivity() {
         }
     }
 
+    private fun openExternalIntent(uriString: String) {
+        try {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(uriString))
+            startActivity(intent)
+        } catch (exception: ActivityNotFoundException) {
+            Toast.makeText(this, R.string.open_in_external_app_failed, Toast.LENGTH_SHORT).show()
+        } catch (exception: SecurityException) {
+            Toast.makeText(this, R.string.open_in_external_app_failed, Toast.LENGTH_SHORT).show()
+        }
+    }
+
     private fun createContentDelegate(): GeckoSession.ContentDelegate {
         val activityReference = WeakReference(this)
         return object : GeckoSession.ContentDelegate {
             override fun onCrash(session: GeckoSession) {
                 Log.e(TAG, "GeckoSession crashed.")
-                val activity = activityReference.get() ?: return
-                activity.runOnUiThread {
-                    Toast.makeText(
-                        activity,
-                        R.string.web_content_crashed,
-                        Toast.LENGTH_LONG
-                    ).show()
-                }
+                activityReference.get()?.handleSessionTerminated(R.string.web_content_crashed)
             }
 
             override fun onKill(session: GeckoSession) {
                 Log.e(TAG, "GeckoSession was killed.")
-                val activity = activityReference.get() ?: return
-                activity.runOnUiThread {
-                    Toast.makeText(
-                        activity,
-                        R.string.web_content_unavailable,
-                        Toast.LENGTH_LONG
-                    ).show()
-                }
+                activityReference.get()?.handleSessionTerminated(R.string.web_content_unavailable)
             }
 
             override fun onCloseRequest(session: GeckoSession) {
@@ -493,6 +656,35 @@ class WebAppActivity : AppCompatActivity() {
                         activity.setWebContentFullscreen(fullScreen)
                     }
                 }
+            }
+        }
+    }
+
+    private fun handleSessionTerminated(messageResId: Int) {
+        needsSessionRecovery = true
+        runOnUiThread {
+            if (isFinishing || isDestroyed) {
+                return@runOnUiThread
+            }
+            val id = webAppId ?: return@runOnUiThread
+            val config = app.webAppRepository.findById(id) ?: return@runOnUiThread
+            if (!isActivityStarted) {
+                return@runOnUiThread
+            }
+            if (recoveryAttempts < MAX_AUTO_RECOVERY_ATTEMPTS) {
+                recoveryAttempts++
+                Toast.makeText(this, R.string.web_content_recovering, Toast.LENGTH_SHORT).show()
+                recoverSession(config)
+            } else {
+                MaterialAlertDialogBuilder(this)
+                    .setTitle(messageResId)
+                    .setMessage(R.string.web_content_recovery_failed)
+                    .setNegativeButton(R.string.cancel) { _, _ -> finish() }
+                    .setPositiveButton(R.string.retry) { _, _ ->
+                        recoveryAttempts = 0
+                        recoverSession(config)
+                    }
+                    .show()
             }
         }
     }
@@ -604,6 +796,7 @@ class WebAppActivity : AppCompatActivity() {
         private const val REQUEST_NOTIFICATION_PERMISSION = 1001
         private const val INVALID_NOTIFICATION_ID = -1
         private const val MEDIA_ARTWORK_SIZE = 512
+        private const val MAX_AUTO_RECOVERY_ATTEMPTS = 2
         private const val WEB_APP_URI_SCHEME = "gwamanager"
         private const val WEB_APP_URI_HOST = "webapp"
 

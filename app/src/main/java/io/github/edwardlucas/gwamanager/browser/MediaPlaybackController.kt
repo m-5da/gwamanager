@@ -33,6 +33,8 @@ object MediaPlaybackController {
     private var positionUpdateTime = 0L
     private var supportedFeatures = defaultFeatures
     private var metadataGeneration = 0L
+    private var lastServiceUpdateMs = 0L
+    private var serviceUpdateScheduled = false
 
     fun onActivated(context: Context, webAppId: String, session: MediaSession) {
         synchronized(lock) {
@@ -128,22 +130,30 @@ object MediaPlaybackController {
         session: MediaSession,
         state: MediaSession.PositionState
     ) {
-        synchronized(lock) {
+        val shouldNotifyService = synchronized(lock) {
             if (activeSession !== session) {
-                return
+                return@synchronized false
             }
-            durationMs = secondsToMillis(state.duration)
-            positionMs = secondsToMillis(state.position).coerceAtMost(
-                durationMs.takeIf { it > 0L } ?: Long.MAX_VALUE
+            val newDurationMs = secondsToMillis(state.duration)
+            val newPositionMs = secondsToMillis(state.position).coerceAtMost(
+                newDurationMs.takeIf { it > 0L } ?: Long.MAX_VALUE
             )
-            playbackRate = state.playbackRate
+            val newPlaybackRate = state.playbackRate
                 .takeIf { it.isFinite() && it != 0.0 }
                 ?.coerceIn(-4.0, 4.0)
                 ?.toFloat()
                 ?: 1f
-            positionUpdateTime = SystemClock.elapsedRealtime()
+            val now = SystemClock.elapsedRealtime()
+            val significantChange = newDurationMs != durationMs || newPlaybackRate != playbackRate
+            durationMs = newDurationMs
+            positionMs = newPositionMs
+            playbackRate = newPlaybackRate
+            positionUpdateTime = now
+            significantChange || (now - lastServiceUpdateMs) >= POSITION_UPDATE_MIN_INTERVAL_MS
         }
-        requestServiceUpdate(context)
+        if (shouldNotifyService) {
+            requestServiceUpdate(context)
+        }
     }
 
     fun onPlay(context: Context, session: MediaSession) {
@@ -217,38 +227,59 @@ object MediaPlaybackController {
     }
 
     fun seekTo(context: Context, positionMs: Long) {
-        synchronized(lock) {
-            activeSession?.seekTo(positionMs.coerceAtLeast(0L) / 1000.0, false)
+        val session = synchronized(lock) { activeSession }
+        session?.seekTo(positionMs.coerceAtLeast(0L) / 1000.0, false)
+        if (session != null) {
+            requestServiceUpdate(context)
         }
-        requestServiceUpdate(context)
     }
 
     fun seekForward(context: Context) {
-        synchronized(lock) {
-            activeSession?.seekForward()
+        val session = synchronized(lock) { activeSession }
+        session?.seekForward()
+        if (session != null) {
+            requestServiceUpdate(context)
         }
-        requestServiceUpdate(context)
     }
 
     fun seekBackward(context: Context) {
-        synchronized(lock) {
-            activeSession?.seekBackward()
+        val session = synchronized(lock) { activeSession }
+        session?.seekBackward()
+        if (session != null) {
+            requestServiceUpdate(context)
         }
-        requestServiceUpdate(context)
     }
 
     fun nextTrack(context: Context) {
-        synchronized(lock) {
-            activeSession?.nextTrack()
+        val session = synchronized(lock) { activeSession }
+        session?.nextTrack()
+        if (session != null) {
+            requestServiceUpdate(context)
         }
-        requestServiceUpdate(context)
     }
 
     fun previousTrack(context: Context) {
-        synchronized(lock) {
-            activeSession?.previousTrack()
+        val session = synchronized(lock) { activeSession }
+        session?.previousTrack()
+        if (session != null) {
+            requestServiceUpdate(context)
         }
-        requestServiceUpdate(context)
+    }
+
+    fun isActiveFor(webAppId: String): Boolean {
+        return synchronized(lock) {
+            activeSession != null &&
+                activeWebAppId == webAppId &&
+                playbackState != PlaybackState.STATE_STOPPED
+        }
+    }
+
+    fun isPlayingFor(webAppId: String): Boolean {
+        return synchronized(lock) {
+            activeSession != null &&
+                activeWebAppId == webAppId &&
+                playbackState == PlaybackState.STATE_PLAYING
+        }
     }
 
     fun refresh(context: Context) {
@@ -280,9 +311,20 @@ object MediaPlaybackController {
 
     private fun requestServiceUpdate(context: Context) {
         val appContext = context.applicationContext
+        synchronized(lock) {
+            if (serviceUpdateScheduled) {
+                return
+            }
+            serviceUpdateScheduled = true
+        }
         mainHandler.post {
             val shouldRunService = synchronized(lock) {
-                activeSession != null && playbackState != PlaybackState.STATE_STOPPED
+                serviceUpdateScheduled = false
+                val active = activeSession != null && playbackState != PlaybackState.STATE_STOPPED
+                if (active) {
+                    lastServiceUpdateMs = SystemClock.elapsedRealtime()
+                }
+                active
             }
             if (!shouldRunService) {
                 return@post
@@ -334,4 +376,5 @@ object MediaPlaybackController {
 
     private const val TAG = "MediaPlaybackController"
     private const val INVALID_METADATA_GENERATION = -1L
+    private const val POSITION_UPDATE_MIN_INTERVAL_MS = 2000L
 }

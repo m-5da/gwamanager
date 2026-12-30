@@ -93,7 +93,7 @@ class WebNotificationBridge(
         val title = notification.title.orEmpty()
         val text = notification.text.orEmpty()
         val builder = NotificationCompat.Builder(context, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setSmallIcon(R.drawable.ic_notification_webapp)
             .setContentTitle(title.ifBlank { context.getString(R.string.app_name) })
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))

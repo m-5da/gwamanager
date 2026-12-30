@@ -33,6 +33,7 @@ class ExtensionStoreActivity : AppCompatActivity() {
 
     private lateinit var geckoView: GeckoView
     private var session: GeckoSession? = null
+    private var canGoBack = false
     private var installInProgress = false
     private var pendingPrompt: GeckoResult<WebExtension.PermissionPromptResponse>? = null
 
@@ -140,13 +141,23 @@ class ExtensionStoreActivity : AppCompatActivity() {
                     }
                     activeSession.processBackPressed().accept(
                         { handled ->
-                            if (handled != true && !isFinishing) {
+                            if (handled == true || isFinishing || isDestroyed) {
+                                return@accept
+                            }
+                            if (canGoBack) {
+                                activeSession.goBack()
+                            } else {
                                 finish()
                             }
                         },
                         { exception ->
                             Log.e(TAG, "Unable to process AMO page back press.", exception)
-                            if (!isFinishing) {
+                            if (isFinishing || isDestroyed) {
+                                return@accept
+                            }
+                            if (canGoBack) {
+                                activeSession.goBack()
+                            } else {
                                 finish()
                             }
                         }
@@ -169,6 +180,10 @@ class ExtensionStoreActivity : AppCompatActivity() {
 
     private fun createNavigationDelegate(): GeckoSession.NavigationDelegate {
         return object : GeckoSession.NavigationDelegate {
+            override fun onCanGoBack(session: GeckoSession, canGoBack: Boolean) {
+                this@ExtensionStoreActivity.canGoBack = canGoBack
+            }
+
             override fun onLoadRequest(
                 session: GeckoSession,
                 request: GeckoSession.NavigationDelegate.LoadRequest

@@ -1,54 +1,93 @@
 package io.github.edwardlucas.gwamanager.browser
 
 import android.util.Log
+import io.github.edwardlucas.gwamanager.data.UserAgentMode
 import org.mozilla.geckoview.GeckoRuntime
 import org.mozilla.geckoview.GeckoSession
 import org.mozilla.geckoview.GeckoSessionSettings
-import io.github.edwardlucas.gwamanager.data.UserAgentMode
 
 class SessionManager {
     private val lock = Any()
-    private val sessions = mutableMapOf<SessionKey, SessionEntry>()
+    private val sessions = mutableMapOf<String, SessionEntry>()
 
     fun getOrCreate(
         webAppId: String,
-        userAgentMode: UserAgentMode,
+        effectiveUserAgentMode: UserAgentMode,
         runtime: GeckoRuntime
     ): GeckoSession {
-        val key = SessionKey(webAppId, userAgentMode)
-        return synchronized(lock) {
-            val existing = sessions[key]
-            if (existing != null && existing.session.isOpen) {
-                Log.d(TAG, "Reusing GeckoSession for WebApp $webAppId ($userAgentMode).")
-                existing.session
-            } else {
-                val settings = GeckoSessionSettings.Builder()
-                    .userAgentOverride(UserAgentProvider.forMode(userAgentMode))
-                    .suspendMediaWhenInactive(false)
-                    .build()
-                val session = GeckoSession(settings)
-                session.open(runtime)
-                sessions[key] = SessionEntry(session)
-                Log.d(TAG, "Created GeckoSession for WebApp $webAppId ($userAgentMode).")
-                session
-            }
+        val resolvedMode = if (effectiveUserAgentMode == UserAgentMode.AUTO) {
+            UserAgentMode.MOBILE
+        } else {
+            effectiveUserAgentMode
         }
+        var sessionToClose: GeckoSession? = null
+        val result = synchronized(lock) {
+            val existing = sessions[webAppId]
+            if (existing != null && existing.userAgentMode == resolvedMode && existing.session.isOpen) {
+                Log.d(TAG, "Reusing GeckoSession for WebApp $webAppId ($resolvedMode).")
+                return@synchronized existing.session
+            }
+            if (existing != null) {
+                Log.d(
+                    TAG,
+                    "Replacing GeckoSession for WebApp $webAppId " +
+                        "(old=${existing.userAgentMode}, new=$resolvedMode, open=${existing.session.isOpen})."
+                )
+                sessionToClose = existing.session
+                sessions.remove(webAppId)
+            }
+            val newSession = createOpenSession(resolvedMode, runtime)
+            sessions[webAppId] = SessionEntry(
+                session = newSession,
+                userAgentMode = resolvedMode
+            )
+            Log.d(TAG, "Created GeckoSession for WebApp $webAppId ($resolvedMode).")
+            newSession
+        }
+        closeSafely(sessionToClose)
+        return result
+    }
+
+    fun recreate(
+        webAppId: String,
+        effectiveUserAgentMode: UserAgentMode,
+        runtime: GeckoRuntime
+    ): GeckoSession {
+        val resolvedMode = if (effectiveUserAgentMode == UserAgentMode.AUTO) {
+            UserAgentMode.MOBILE
+        } else {
+            effectiveUserAgentMode
+        }
+        val previous = synchronized(lock) {
+            val removed = sessions.remove(webAppId)?.session
+            val newSession = createOpenSession(resolvedMode, runtime)
+            sessions[webAppId] = SessionEntry(
+                session = newSession,
+                userAgentMode = resolvedMode
+            )
+            removed to newSession
+        }
+        closeSafely(previous.first)
+        return previous.second
     }
 
     fun loadUrl(
         webAppId: String,
-        userAgentMode: UserAgentMode,
         url: String,
         session: GeckoSession
     ) {
-        synchronized(lock) {
-            val entry = sessions[SessionKey(webAppId, userAgentMode)]
+        val shouldLoad = synchronized(lock) {
+            val entry = sessions[webAppId]
             if (entry == null || entry.session !== session || entry.lastLoadedUrl == url) {
-                return
+                false
+            } else {
+                entry.lastLoadedUrl = url
+                true
             }
-            entry.lastLoadedUrl = url
         }
-        session.loadUri(url)
+        if (shouldLoad) {
+            session.loadUri(url)
+        }
     }
 
     fun markLoadFailed(session: GeckoSession) {
@@ -57,22 +96,63 @@ class SessionManager {
         }
     }
 
-    fun close(webAppId: String) {
-        synchronized(lock) {
-            val keys = sessions.keys.filter { it.webAppId == webAppId }
-            keys.forEach { key ->
-                sessions.remove(key)?.session?.takeIf { it.isOpen }?.close()
-            }
+    fun isOpen(webAppId: String): Boolean {
+        return synchronized(lock) {
+            sessions[webAppId]?.session?.isOpen == true
         }
     }
 
-    private data class SessionKey(
-        val webAppId: String,
-        val userAgentMode: UserAgentMode
-    )
+    fun close(webAppId: String) {
+        val sessionToClose = synchronized(lock) {
+            sessions.remove(webAppId)?.session
+        }
+        closeSafely(sessionToClose)
+    }
+
+    private fun createOpenSession(
+        resolvedMode: UserAgentMode,
+        runtime: GeckoRuntime
+    ): GeckoSession {
+        val isDesktop = resolvedMode == UserAgentMode.DESKTOP
+        val settings = GeckoSessionSettings.Builder()
+            .userAgentMode(
+                if (isDesktop) {
+                    GeckoSessionSettings.USER_AGENT_MODE_DESKTOP
+                } else {
+                    GeckoSessionSettings.USER_AGENT_MODE_MOBILE
+                }
+            )
+            .viewportMode(
+                if (isDesktop) {
+                    GeckoSessionSettings.VIEWPORT_MODE_DESKTOP
+                } else {
+                    GeckoSessionSettings.VIEWPORT_MODE_MOBILE
+                }
+            )
+            .userAgentOverride(UserAgentProvider.forMode(resolvedMode))
+            .suspendMediaWhenInactive(false)
+            .build()
+        return GeckoSession(settings).also { session ->
+            session.open(runtime)
+        }
+    }
+
+    private fun closeSafely(session: GeckoSession?) {
+        if (session == null) {
+            return
+        }
+        try {
+            if (session.isOpen) {
+                session.close()
+            }
+        } catch (exception: IllegalStateException) {
+            Log.w(TAG, "Ignoring close error on already-closed GeckoSession.", exception)
+        }
+    }
 
     private data class SessionEntry(
         val session: GeckoSession,
+        val userAgentMode: UserAgentMode,
         var lastLoadedUrl: String? = null
     )
 

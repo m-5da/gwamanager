@@ -5,12 +5,16 @@ import io.github.edwardlucas.gwamanager.browser.GlobalExtensionInstaller
 import io.github.edwardlucas.gwamanager.browser.SessionManager
 import io.github.edwardlucas.gwamanager.browser.WebNotificationBridge
 import io.github.edwardlucas.gwamanager.browser.WebExtensionManager
+import io.github.edwardlucas.gwamanager.data.AppPreferences
 import io.github.edwardlucas.gwamanager.data.WebAppRepository
 import io.github.edwardlucas.gwamanager.data.WebExtensionRepository
 import io.github.edwardlucas.gwamanager.launcher.WebAppShortcutManager
 import org.mozilla.geckoview.GeckoRuntime
 
 class GwaManagerApplication : Application() {
+    lateinit var appPreferences: AppPreferences
+        private set
+
     lateinit var webAppRepository: WebAppRepository
         private set
 
@@ -32,6 +36,7 @@ class GwaManagerApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        appPreferences = AppPreferences(this)
         webAppRepository = WebAppRepository(this)
         webAppShortcutManager = WebAppShortcutManager(this)
         webAppShortcutManager.sync(webAppRepository.getAll())

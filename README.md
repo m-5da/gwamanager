@@ -20,13 +20,21 @@ browser.
 
 ## Features
 
-- Register WebApps with custom names, URLs, and mobile or desktop User-Agent
-  modes.
+- Register WebApps with custom names, URLs, and an **Auto**, mobile, or
+  desktop display mode. Auto picks the tablet/PC layout on screens with a
+  smallest width of 600dp or more; the default for new WebApps can be changed
+  in the app settings.
+- Create a WebApp straight from the Android share sheet: share a link to GWA
+  Manager and the add dialog opens pre-filled.
 - Run WebApps in separate Android activities and recent-apps entries.
 - Add WebApps to the launcher with icons obtained from the site or its PWA
   manifest.
 - Share GeckoView browsing storage across WebApps.
-- Support web notifications, media playback controls, and web fullscreen.
+- Support web notifications, media playback controls (kept alive in the
+  background while media is active), and web fullscreen.
+- Back navigation walks the web page history and only closes the WebApp when
+  there is nothing left to go back to.
+- Crashed or killed Gecko sessions are recovered automatically.
 - Install WebExtensions from local `.xpi` files or Mozilla Add-ons.
 - Include a built-in WebExtension for common WebApp behavior.
 
@@ -56,9 +64,9 @@ project intentionally avoids advertising and analytics SDKs.
 
 ## Download
 
-The current GitHub release includes the signed APK:
+The latest GitHub release includes the signed APK:
 
-[Download `gwa_manager.apk`](https://github.com/Edward-Lucas/gwamanager/releases/download/v1.0.2/gwa_manager.apk)
+[Download `gwa_manager.apk`](https://github.com/m-5da/gwamanager/releases/latest/download/gwa_manager.apk)
 
 The application ID is `io.github.edwardlucas.gwamanager`.
 

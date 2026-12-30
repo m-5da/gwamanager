@@ -17,6 +17,7 @@ import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
+import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.Executors
 import kotlin.math.roundToInt
@@ -26,7 +27,7 @@ import org.json.JSONObject
 class WebAppIconLoader(context: Context) {
     private val appContext = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val iconExecutor = Executors.newSingleThreadExecutor { runnable ->
+    private val iconExecutor = Executors.newFixedThreadPool(ICON_LOADER_THREADS) { runnable ->
         Thread(runnable, "WebAppIcon").apply {
             isDaemon = true
         }
@@ -213,7 +214,7 @@ class WebAppIconLoader(context: Context) {
 
     @Throws(IOException::class)
     private fun downloadIcon(iconUrl: String, config: WebAppConfig): Bitmap? {
-        val connection = openConnection(iconUrl, config, "image/*") ?: return null
+        val connection = openConnectionFollowingRedirects(iconUrl, config, "image/*") ?: return null
         try {
             if (connection.responseCode !in HTTP_SUCCESS..HTTP_SUCCESS_MAX) {
                 return null
@@ -232,8 +233,11 @@ class WebAppIconLoader(context: Context) {
 
     @Throws(IOException::class)
     private fun fetchDocument(url: String, config: WebAppConfig): FetchedDocument? {
-        val connection = openConnection(url, config, "text/html, application/manifest+json, application/json")
-            ?: return null
+        val connection = openConnectionFollowingRedirects(
+            url,
+            config,
+            "text/html, application/manifest+json, application/json"
+        ) ?: return null
         try {
             if (connection.responseCode !in HTTP_SUCCESS..HTTP_SUCCESS_MAX) {
                 return null
@@ -262,22 +266,53 @@ class WebAppIconLoader(context: Context) {
         }
     }
 
-    private fun openConnection(
+    @Throws(IOException::class)
+    private fun openConnectionFollowingRedirects(
         resourceUrl: String,
         config: WebAppConfig,
         accept: String
     ): HttpURLConnection? {
-        val connection = URL(resourceUrl).openConnection() as? HttpURLConnection ?: return null
-        connection.instanceFollowRedirects = true
-        connection.connectTimeout = NETWORK_TIMEOUT_MS
-        connection.readTimeout = NETWORK_TIMEOUT_MS
-        connection.requestMethod = "GET"
-        connection.setRequestProperty("Accept", accept)
-        connection.setRequestProperty(
-            "User-Agent",
-            UserAgentProvider.forMode(config.userAgentMode)
-        )
-        return connection
+        var currentUrl = resourceUrl
+        repeat(MAX_REDIRECTS + 1) { attempt ->
+            val parsed = try {
+                URI(currentUrl)
+            } catch (exception: java.net.URISyntaxException) {
+                return null
+            }
+            val scheme = parsed.scheme?.lowercase(Locale.ROOT)
+            if ((scheme != "http" && scheme != "https") || parsed.host.isNullOrBlank()) {
+                return null
+            }
+            val connection = URL(currentUrl).openConnection() as? HttpURLConnection ?: return null
+            connection.instanceFollowRedirects = false
+            connection.connectTimeout = NETWORK_TIMEOUT_MS
+            connection.readTimeout = NETWORK_TIMEOUT_MS
+            connection.requestMethod = "GET"
+            connection.setRequestProperty("Accept", accept)
+            connection.setRequestProperty(
+                "User-Agent",
+                UserAgentProvider.forMode(
+                    config.userAgentMode,
+                    appContext.resources.configuration.smallestScreenWidthDp
+                )
+            )
+            val code = connection.responseCode
+            if (code in HTTP_REDIRECT_CODES) {
+                if (attempt >= MAX_REDIRECTS) {
+                    connection.disconnect()
+                    return null
+                }
+                val location = connection.getHeaderField("Location")?.trim().orEmpty()
+                connection.disconnect()
+                if (location.isEmpty()) {
+                    return null
+                }
+                currentUrl = resolveResourceUrl(currentUrl, location) ?: return null
+            } else {
+                return connection
+            }
+        }
+        return null
     }
 
     private fun parsePageLinks(html: String): ParsedPageLinks {
@@ -502,16 +537,28 @@ class WebAppIconLoader(context: Context) {
     }
 
     private fun iconFile(config: WebAppConfig): File {
-        val mode = config.userAgentMode.name.lowercase(Locale.ROOT)
-        return File(iconDirectory, "${config.id}-${config.url.hashCode()}-$mode.png")
+        val effectiveMode = config.userAgentMode.resolve(
+            appContext.resources.configuration.smallestScreenWidthDp
+        ).name.lowercase(Locale.ROOT)
+        val urlHash = sha256Prefix(config.url)
+        return File(iconDirectory, "${config.id}-$urlHash-$effectiveMode.png")
+    }
+
+    private fun sha256Prefix(value: String): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(value.toByteArray(Charsets.UTF_8))
+        return digest.take(8).joinToString("") { byte -> "%02x".format(byte) }
     }
 
     private fun iconKey(config: WebAppConfig): String {
-        return "${config.id}\u0000${config.url}\u0000${config.userAgentMode.name}"
+        val effectiveMode = config.userAgentMode.resolve(
+            appContext.resources.configuration.smallestScreenWidthDp
+        ).name
+        return "${config.id}\u0000${config.url}\u0000$effectiveMode"
     }
 
     private fun targetIconSize(mode: UserAgentMode): Int {
-        return if (mode == UserAgentMode.DESKTOP) {
+        return if (mode.resolve(appContext.resources.configuration.smallestScreenWidthDp) == UserAgentMode.DESKTOP) {
             DESKTOP_ICON_SIZE
         } else {
             MOBILE_ICON_SIZE
@@ -555,13 +602,15 @@ class WebAppIconLoader(context: Context) {
         const val MAX_DOCUMENT_BYTES = 1024 * 1024L
         const val BUFFER_SIZE = 8192
         const val NETWORK_TIMEOUT_MS = 5000
+        const val MAX_REDIRECTS = 5
+        const val ICON_LOADER_THREADS = 3
         const val HTTP_SUCCESS = 200
         const val HTTP_SUCCESS_MAX = 299
+        val HTTP_REDIRECT_CODES = setOf(301, 302, 303, 307, 308)
         val FALLBACK_PATHS = listOf(
             "/apple-touch-icon.png",
             "/favicon.png",
-            "/favicon.ico",
-            "/favicon.svg"
+            "/favicon.ico"
         )
         val MANIFEST_PATHS = listOf("/manifest.json", "/manifest.webmanifest")
         val LINK_TAG_PATTERN = Regex(

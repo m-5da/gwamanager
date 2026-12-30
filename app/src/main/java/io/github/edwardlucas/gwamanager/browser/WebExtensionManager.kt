@@ -29,7 +29,8 @@ class WebExtensionManager(
     private var installedRuntime: GeckoRuntime? = null
     private var controller: WebExtensionController? = null
     private val installedExtensions = ConcurrentHashMap<String, WebExtension>()
-    private val pendingInstallLocations = ConcurrentHashMap.newKeySet<String>()
+    private val pendingRestoreIds = ConcurrentHashMap.newKeySet<String>()
+    private var pendingLocalInstall: PendingLocalInstall? = null
     private var pendingRemoteInstall: PendingRemoteInstall? = null
 
     private val promptDelegate = object : WebExtensionController.PromptDelegate {
@@ -59,10 +60,29 @@ class WebExtensionManager(
                     dataCollectionPermissions
                 )
             }
-            val approved = synchronized(lock) {
-                pendingInstallLocations.isNotEmpty() ||
-                    repository.getAll().any { stored -> stored.id == extension.id }
+            val localInstall = synchronized(lock) { pendingLocalInstall }
+            if (localInstall != null) {
+                val prompt = localInstall.prompt
+                if (prompt != null) {
+                    return prompt(
+                        extension,
+                        permissions,
+                        origins,
+                        dataCollectionPermissions
+                    )
+                }
+                val expectedId = localInstall.expectedManifestId
+                val localApproved = expectedId != null && expectedId == extension.id
+                return GeckoResult.fromValue(
+                    WebExtension.PermissionPromptResponse(
+                        localApproved,
+                        false,
+                        false
+                    )
+                )
             }
+            val approved = pendingRestoreIds.contains(extension.id) &&
+                repository.getAll().any { stored -> stored.id == extension.id }
             return GeckoResult.fromValue(
                 WebExtension.PermissionPromptResponse(
                     approved,
@@ -106,6 +126,7 @@ class WebExtensionManager(
 
     fun install(
         imported: ImportedWebExtension,
+        prompt: WebExtensionInstallPrompt? = null,
         callback: (Result<StoredWebExtension>) -> Unit
     ) {
         val activeController = try {
@@ -118,14 +139,24 @@ class WebExtensionManager(
             return
         }
         val location = imported.file.toURI().toString()
-        pendingInstallLocations.add(location)
+        synchronized(lock) {
+            if (pendingLocalInstall != null || pendingRemoteInstall != null) {
+                finishInstall(
+                    imported,
+                    callback,
+                    Result.failure(IllegalStateException("Another WebExtension installation is in progress."))
+                )
+                return
+            }
+            pendingLocalInstall = PendingLocalInstall(location, imported.manifestId, prompt)
+        }
         try {
             activeController.install(
                 location,
                 WebExtensionController.INSTALLATION_METHOD_FROM_FILE
             ).accept(
                 { extension ->
-                    pendingInstallLocations.remove(location)
+                    clearLocalInstall(location)
                     if (extension == null || extension.id.isBlank()) {
                         finishInstall(
                             imported,
@@ -178,7 +209,7 @@ class WebExtensionManager(
                     finishInstall(imported, callback, Result.success(stored))
                 },
                 { exception ->
-                    pendingInstallLocations.remove(location)
+                    clearLocalInstall(location)
                     finishInstall(
                         imported,
                         callback,
@@ -189,13 +220,13 @@ class WebExtensionManager(
                 }
             )
         } catch (exception: IllegalArgumentException) {
-            pendingInstallLocations.remove(location)
+            clearLocalInstall(location)
             finishInstall(imported, callback, Result.failure(exception))
         } catch (exception: IllegalStateException) {
-            pendingInstallLocations.remove(location)
+            clearLocalInstall(location)
             finishInstall(imported, callback, Result.failure(exception))
         } catch (exception: SecurityException) {
-            pendingInstallLocations.remove(location)
+            clearLocalInstall(location)
             finishInstall(imported, callback, Result.failure(exception))
         }
     }
@@ -223,7 +254,7 @@ class WebExtensionManager(
             return
         }
         synchronized(lock) {
-            if (pendingRemoteInstall != null) {
+            if (pendingRemoteInstall != null || pendingLocalInstall != null) {
                 finish(
                     callback,
                     Result.failure(IllegalStateException("Another WebExtension installation is in progress."))
@@ -232,7 +263,6 @@ class WebExtensionManager(
             }
             pendingRemoteInstall = PendingRemoteInstall(normalizedLocation, prompt)
         }
-        pendingInstallLocations.add(normalizedLocation)
         try {
             activeController.install(
                 normalizedLocation,
@@ -393,38 +423,45 @@ class WebExtensionManager(
         location: String,
         installationMethod: String
     ) {
-        pendingInstallLocations.add(location)
+        pendingRestoreIds.add(stored.id)
         try {
             activeController.install(
                 location,
                 installationMethod
             ).accept(
                 { extension ->
-                    pendingInstallLocations.remove(location)
+                    pendingRestoreIds.remove(stored.id)
                     if (extension != null) {
                         installedExtensions[extension.id] = extension
                         Log.i(TAG, "Restored WebExtension: ${extension.id}.")
                     }
                 },
                 { exception ->
-                    pendingInstallLocations.remove(location)
+                    pendingRestoreIds.remove(stored.id)
                     Log.e(TAG, "Unable to restore WebExtension ${stored.id}.", exception)
                 }
             )
         } catch (exception: IllegalArgumentException) {
-            pendingInstallLocations.remove(location)
+            pendingRestoreIds.remove(stored.id)
             Log.e(TAG, "Invalid WebExtension location for ${stored.id}.", exception)
         } catch (exception: IllegalStateException) {
-            pendingInstallLocations.remove(location)
+            pendingRestoreIds.remove(stored.id)
             Log.e(TAG, "Unable to restore WebExtension ${stored.id}.", exception)
         } catch (exception: SecurityException) {
-            pendingInstallLocations.remove(location)
+            pendingRestoreIds.remove(stored.id)
             Log.e(TAG, "WebExtension restore access was denied for ${stored.id}.", exception)
         }
     }
 
+    private fun clearLocalInstall(location: String) {
+        synchronized(lock) {
+            if (pendingLocalInstall?.location == location) {
+                pendingLocalInstall = null
+            }
+        }
+    }
+
     private fun clearRemoteInstall(location: String) {
-        pendingInstallLocations.remove(location)
         synchronized(lock) {
             if (pendingRemoteInstall?.location == location) {
                 pendingRemoteInstall = null
@@ -480,6 +517,12 @@ class WebExtensionManager(
         const val TAG = "WebExtensionManager"
         const val GLOBAL_EXTENSION_ID = "global-extension@gwamanager.local"
     }
+
+    private data class PendingLocalInstall(
+        val location: String,
+        val expectedManifestId: String?,
+        val prompt: WebExtensionInstallPrompt?
+    )
 
     private data class PendingRemoteInstall(
         val location: String,
