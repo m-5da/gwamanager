@@ -56,11 +56,12 @@ project intentionally avoids advertising and analytics SDKs.
 
 ## Requirements
 
-- Android 12 or later (API 31+).
+- Android 12 or later (API 31+) on a 64-bit ARM device (`arm64-v8a`). 32-bit
+  ARM and x86 devices or emulators are not supported by the release APK.
 - Internet access for websites and WebApp metadata.
 - Several hundred megabytes of free storage for the GeckoView runtime and
-  WebApp data. The release APK is large because it bundles native Gecko
-  runtime components.
+  WebApp data. The release APK (about 200 MB) is large because it bundles
+  native Gecko runtime components.
 
 ## Download
 

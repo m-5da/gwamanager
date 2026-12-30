@@ -27,6 +27,12 @@ android {
         versionCode = 3
         versionName = "1.1.0"
 
+        // GeckoView bundles a ~150MB engine per CPU architecture. Android 12+
+        // devices are 64-bit ARM, so ship only that ABI to keep the APK small.
+        ndk {
+            abiFilters += "arm64-v8a"
+        }
+
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
